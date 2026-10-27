@@ -112,6 +112,7 @@ def motion_correct(
     target_spacing,
     timeseries_spacing,
     steps,
+    indices=None,
     mask=None,
     cluster=None,
     cluster_kwargs={},
@@ -224,18 +225,27 @@ def motion_correct(
         static_transform_list = []
         if static_transforms_zarr is not None:
             static_transform_list.append(static_transforms_zarr[index])
-        transform = alignment_pipeline(
-            fix, mov, target_spacing, timeseries_spacing,
-            steps, fix_mask=mask,
-            static_transform_list=static_transform_list,
-        )
+
+        try:
+            transform = alignment_pipeline(
+                fix, mov, target_spacing, timeseries_spacing,
+                steps, fix_mask=mask,
+                static_transform_list=static_transform_list,
+            )
+
+        except:
+            transform = np.eye(4)
+
         if write_path:
             output[index] = transform
             return True
         return transform
 
     # submit all alignments
-    futures = cluster.client.map(align_frame_pair, range(timeseries.shape[0]))
+    if indices is None:
+        indices = range(timeseries.shape[0])
+
+    futures = cluster.client.map(align_frame_pair, indices)
     if not write_path:
         output = np.empty(output_shape, dtype=np.float32)
         future_keys = [f.key for f in futures]
@@ -667,12 +677,17 @@ def resample_frames(
     interpolator='1',
     static_transform_list_before=[],
     static_transform_list_after=[],
+    parallelize=True,
     cluster=None,
     cluster_kwargs={},
     temporary_directory=None,
     write_path=None,
     **kwargs,
 ):
+    # Hack to support mask thresholding without modifying apply_transform's signature.
+    # We pop this before apply_transform to avoid TypeError on unknown kwargs.
+    mask_threshold = kwargs.pop('mask_threshold', None)
+
     """
     Resample a 4D dataset using a set of motion correction transforms
 
@@ -801,12 +816,28 @@ def resample_frames(
         a = [np.load(x) if isinstance(x, str) else x for x in static_transform_list_before]
         b = [np.load(x) if isinstance(x, str) else x for x in static_transform_list_after]
         transform_list = a + transform_list + b
+
+        # If a mask_threshold is provided, we need to prevent apply_transform from truncating
+        # the interpolated float values back to integer. We do this by passing a tuple for `fix`
+        # that specifies float32 as the target dtype, tricking apply_transform.
+        if mask_threshold is not None:
+            original_dtype = fix.dtype
+            fix_arg = fix.shape + (np.float32,)
+        else:
+            fix_arg = fix
+
         aligned = apply_transform(
-            fix, mov, target_spacing, timeseries_spacing,
+            fix_arg, mov, target_spacing, timeseries_spacing,
             transform_list=transform_list,
             interpolator=interpolator,
             **kwargs,
         )
+
+        # Apply the threshold manually and restore original foreground intensity
+        if mask_threshold is not None:
+            max_val = np.max(mov)
+            aligned = np.where(aligned >= mask_threshold, max_val, 0).astype(original_dtype)
+
         if os.path.isfile(temporary_directory.name + '/mask.npy'):
             mask = np.load(temporary_directory.name + '/mask.npy')
             aligned = aligned * mask
@@ -815,19 +846,27 @@ def resample_frames(
             return True
         return aligned
 
-    # distribute and wait for completion
-    futures = cluster.client.map(
-        apply_transform_to_frame, range(transform_list_zarr[0].shape[0]),
-        static_transform_list_before=static_transform_list_before,
-        static_transform_list_after=static_transform_list_after,
-    )
-    if not write_path:
-        output = np.empty(output_shape, dtype=target.dtype)
-        future_keys = [f.key for f in futures]
-        for batch in as_completed(futures, with_results=True).batches():
-            for future, result in batch:
-                output[future_keys.index(future.key)] = result
+    if parallelize:
+        # distribute and wait for completion
+        futures = cluster.client.map(
+            apply_transform_to_frame, range(transform_list_zarr[0].shape[0]),
+            static_transform_list_before=static_transform_list_before,
+            static_transform_list_after=static_transform_list_after,
+        )
+
+        if not write_path:
+            output = np.empty(output_shape, dtype=target.dtype)
+            future_keys = [f.key for f in futures]
+            for batch in as_completed(futures, with_results=True).batches():
+                for future, result in batch:
+                    output[future_keys.index(future.key)] = result
+        else:
+            all_written = np.all(cluster.client.gather(futures))
+
     else:
-        all_written = np.all(cluster.client.gather(futures))
+        from tqdm import tqdm_notebook as tqdm
+        output = [apply_transform_to_frame(t, static_transform_list_before, static_transform_list_after)\
+            for t in tqdm(range(transform_list_zarr[0].shape[0]))]
+
     return output
 
